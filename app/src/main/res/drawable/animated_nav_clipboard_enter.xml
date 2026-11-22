@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="utf-8"?>
+<animated-vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt">
+    <aapt:attr name="android:drawable">
+        <vector
+            android:width="24dp"
+            android:height="24dp"
+            android:viewportWidth="24"
+            android:viewportHeight="24">
+            <group
+                android:name="board_group"
+                android:pivotX="12"
+                android:pivotY="13">
+                <path
+                    android:name="board"
+                    android:pathData="M6.5,5.5 L17.5,5.5 Q19.5,5.5 19.5,7.5 L19.5,19 Q19.5,21 17.5,21 L6.5,21 Q4.5,21 4.5,19 L4.5,7.5 Q4.5,5.5 6.5,5.5 Z"
+                    android:strokeColor="#000000"
+                    android:strokeLineCap="round"
+                    android:strokeLineJoin="round"
+                    android:strokeWidth="1.9" />
+                <group
+                    android:name="lines_group"
+                    android:pivotX="8"
+                    android:pivotY="13">
+                    <path
+                        android:name="lines"
+                        android:pathData="M8.5,11.2 L15.5,11.2 M8.5,15.2 L13.2,15.2"
+                        android:strokeColor="#000000"
+                        android:strokeLineCap="round"
+                        android:strokeWidth="1.9" />
+                </group>
+            </group>
+            <group
+                android:name="clip_group"
+                android:pivotX="12"
+                android:pivotY="4.5">
+                <path
+                    android:name="clip"
+                    android:fillColor="#000000"
+                    android:pathData="M9.5,2.8 L14.5,2.8 Q15.8,2.8 15.8,4.1 L15.8,5.8 Q15.8,6.6 15,6.6 L9,6.6 Q8.2,6.6 8.2,5.8 L8.2,4.1 Q8.2,2.8 9.5,2.8 Z" />
+            </group>
+        </vector>
+    </aapt:attr>
+    <target android:name="board_group">
+        <aapt:attr name="android:animation">
+            <set android:ordering="together">
+                <objectAnimator
+                    android:duration="320"
+                    android:interpolator="@android:anim/overshoot_interpolator"
+                    android:propertyName="scaleX"
+                    android:valueFrom="0.88"
+                    android:valueTo="1.0"
+                    android:valueType="floatType" />
+                <objectAnimator
+                    android:duration="320"
+                    android:interpolator="@android:anim/overshoot_interpolator"
+                    android:propertyName="scaleY"
+                    android:valueFrom="0.88"
+                    android:valueTo="1.0"
+                    android:valueType="floatType" />
+            </set>
+        </aapt:attr>
+    </target>
+    <target android:name="lines_group">
+        <aapt:attr name="android:animation">
+            <objectAnimator
+                android:duration="280"
+                android:interpolator="@android:anim/overshoot_interpolator"
+                android:propertyName="scaleX"
+                android:valueFrom="0.65"
+                android:valueTo="1.0"
+                android:valueType="floatType" />
+        </aapt:attr>
+    </target>
+    <target android:name="clip_group">
+        <aapt:attr name="android:animation">
+            <objectAnimator
+                android:duration="320"
+                android:interpolator="@android:anim/overshoot_interpolator"
+                android:propertyName="translateY"
+                android:valueFrom="-1.6"
+                android:valueTo="0.0"
+                android:valueType="floatType" />
+        </aapt:attr>
+    </target>
+</animated-vector>

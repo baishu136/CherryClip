@@ -16,6 +16,7 @@
 
         <activity
             android:name=".MainActivity"
+            android:theme="@style/Theme.CherryClip.Starting"
             android:exported="true"
             android:launchMode="singleTop"
             android:windowSoftInputMode="adjustResize">

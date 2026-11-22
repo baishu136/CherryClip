@@ -1,6 +1,7 @@
 package com.cherryclip.app.clipboard
 
 import android.app.PendingIntent
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.os.Build
 import android.service.quicksettings.Tile
@@ -18,6 +19,8 @@ class ClipboardTileService : TileService() {
         }
     }
 
+    // The Intent overload is required below API 34; API 34+ uses PendingIntent below.
+    @SuppressLint("StartActivityAndCollapseDeprecated")
     override fun onClick() {
         super.onClick()
         val intent = Intent(this, QuickPasteActivity::class.java).apply {

@@ -1,22 +1,32 @@
 package com.cherryclip.app.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.IndicationNodeFactory
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,10 +35,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.Search
@@ -36,22 +48,43 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
+import androidx.compose.ui.node.DelegatableNode
+import androidx.compose.ui.node.DrawModifierNode
+import androidx.compose.ui.node.currentValueOf
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -61,8 +94,110 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.cherryclip.app.model.ClipFilter
 import com.cherryclip.app.model.ClipType
-import com.cherryclip.app.ui.theme.CherryDimens
+import com.cherryclip.app.ui.theme.CherryShapes
 import com.cherryclip.app.ui.theme.CherryTheme
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+
+/**
+ * 基于 Compose IndicationNodeFactory（Modifier.Node）的高性能按压透明反馈（v1.5.0）：
+ * - 非 @Composable 实现，保持列表项/按钮 Modifier 100% 可跳过与零分配。
+ * - 非按压态直接透传 drawContent()，零额外图层；仅在按压期间在 Draw 阶段应用 alpha。
+ * - 通过 CompositionLocalConsumerModifierNode 自动响应 LocalAnimatorsEnabled 开关。
+ */
+@Immutable
+data class CherryPressIndication(
+    val pressedAlpha: Float = 0.80f
+) : IndicationNodeFactory {
+    override fun create(interactionSource: InteractionSource): DelegatableNode {
+        return CherryPressIndicationNode(interactionSource, pressedAlpha)
+    }
+}
+
+private class CherryPressIndicationNode(
+    private val interactionSource: InteractionSource,
+    private val pressedAlpha: Float
+) : Modifier.Node(), DrawModifierNode, CompositionLocalConsumerModifierNode {
+
+    private val alphaAnim = Animatable(1f)
+    private val layerPaint = Paint()
+    private var animJob: Job? = null
+
+    override fun onAttach() {
+        coroutineScope.launch {
+            var pressCount = 0
+            interactionSource.interactions.collect { interaction ->
+                val wasPressed = pressCount > 0
+                when (interaction) {
+                    is PressInteraction.Press -> pressCount++
+                    is PressInteraction.Release, is PressInteraction.Cancel ->
+                        pressCount = (pressCount - 1).coerceAtLeast(0)
+                }
+                val nowPressed = pressCount > 0
+                if (wasPressed != nowPressed) {
+                    val target = if (nowPressed) pressedAlpha else 1f
+                    val animEnabled = currentValueOf(LocalAnimatorsEnabled)
+                    animJob?.cancel()
+                    animJob = coroutineScope.launch {
+                        if (animEnabled) {
+                            alphaAnim.animateTo(target, tween(if (nowPressed) 90 else 130))
+                        } else {
+                            alphaAnim.snapTo(target)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onDetach() {
+        animJob?.cancel()
+        animJob = null
+    }
+
+    override fun ContentDrawScope.draw() {
+        val alpha = alphaAnim.value
+        if (alpha >= 0.999f) {
+            drawContent()
+        } else {
+            layerPaint.alpha = alpha
+            val bounds = Rect(0f, 0f, size.width, size.height)
+            drawContext.canvas.saveLayer(bounds, layerPaint)
+            try {
+                drawContent()
+            } finally {
+                drawContext.canvas.restore()
+            }
+        }
+    }
+}
+
+object CherryPressDefaults {
+    val Card = CherryPressIndication(pressedAlpha = 0.80f)
+    val Control = CherryPressIndication(pressedAlpha = 0.72f)
+    val Subtle = CherryPressIndication(pressedAlpha = 0.68f)
+
+    fun of(pressedAlpha: Float): CherryPressIndication = when (pressedAlpha) {
+        0.80f -> Card
+        0.72f -> Control
+        0.68f -> Subtle
+        else -> CherryPressIndication(pressedAlpha)
+    }
+}
+
+/** 非 @Composable 按压反馈修饰符：无重组开销、支持 Skippable，替代旧版 composed modifier。 */
+fun Modifier.cherryPressFeedback(
+    enabled: Boolean = true,
+    pressedAlpha: Float = 0.80f,
+    role: Role? = null,
+    onClick: () -> Unit
+): Modifier = clickable(
+    interactionSource = null,
+    indication = CherryPressDefaults.of(pressedAlpha),
+    enabled = enabled,
+    role = role,
+    onClick = onClick
+)
 
 @Composable
 fun CherryBrandMark(
@@ -78,13 +213,13 @@ fun CherryBrandMark(
     val cardFront = Color(0xFFDFE2FE)
     val containerBg = if (palette.isDark) Color(0xFF1C1D33) else Color(0xFFF2F3FE)
     val containerOutline = if (palette.isDark) Color(0x33A9AEFC) else Color(0x2E959BFB)
+    val shape = remember(size) { RoundedCornerShape(size * 0.30f) }
 
     Box(
         modifier = modifier
             .size(size)
-            .clip(RoundedCornerShape(size * 0.30f))
-            .background(containerBg)
-            .border(1.dp, containerOutline, RoundedCornerShape(size * 0.30f)),
+            .background(containerBg, shape)
+            .border(1.dp, containerOutline, shape),
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.size(size * 0.78f)) {
@@ -117,6 +252,27 @@ fun CherryBrandMark(
 }
 
 @Composable
+fun CherryCountPill(
+    text: String,
+    modifier: Modifier = Modifier
+) {
+    val palette = CherryTheme.palette
+    Box(
+        modifier = modifier
+            .background(palette.secondary, CherryShapes.Pill)
+            .padding(horizontal = 8.dp, vertical = 2.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = palette.mutedForeground,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
 fun CherrySearchPill(
     query: String,
     onQueryChange: (String) -> Unit,
@@ -128,9 +284,8 @@ fun CherrySearchPill(
         modifier = modifier
             .fillMaxWidth()
             .height(44.dp)
-            .clip(RoundedCornerShape(CherryDimens.RadiusFull))
-            .background(palette.card)
-            .border(1.dp, palette.border, RoundedCornerShape(CherryDimens.RadiusFull))
+            .background(palette.card, CherryShapes.Pill)
+            .border(1.dp, palette.border, CherryShapes.Pill)
             .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -167,7 +322,7 @@ fun CherrySearchPill(
         if (query.isNotEmpty()) {
             IconButton(
                 onClick = { onQueryChange("") },
-                modifier = Modifier.size(28.dp)
+                modifier = Modifier.size(40.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
@@ -181,7 +336,7 @@ fun CherrySearchPill(
 }
 
 @Composable
-fun CherryFilterRail(
+fun CherryFilterDropdown(
     selected: ClipFilter,
     counts: Map<ClipFilter, Int>,
     onSelect: (ClipFilter) -> Unit,
@@ -190,175 +345,57 @@ fun CherryFilterRail(
 ) {
     val palette = CherryTheme.palette
     var expanded by remember { mutableStateOf(false) }
-    val scrimInteraction = remember { MutableInteractionSource() }
-    val railShape = RoundedCornerShape(CherryDimens.RadiusLg)
-
-    Box(modifier = modifier) {
-        // 展开时背后的遮罩，点击空白处收起
-        if (expanded) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = if (palette.isDark) 0.55f else 0.26f))
-                    .clickable(interactionSource = scrimInteraction, indication = null) {
-                        expanded = false
-                    }
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    Box(modifier) {
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .clip(CherryShapes.Xl)
+                .background(if (selected == ClipFilter.ALL) palette.card else palette.primarySoft)
+                .border(
+                    1.dp,
+                    if (selected == ClipFilter.ALL) palette.border else palette.primary.copy(alpha = .35f),
+                    CherryShapes.Xl
+                )
+                .cherryPressFeedback(pressedAlpha = 0.72f) {
+                    focus.clearFocus()
+                    keyboard?.hide()
+                    expanded = !expanded
+                }
+                .semantics { stateDescription = if (expanded) "已展开" else "已收起" },
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                Icons.Rounded.FilterList,
+                contentDescription = "筛选：${selected.label}",
+                tint = if (selected == ClipFilter.ALL) palette.mutedForeground else palette.primary,
+                modifier = Modifier.size(20.dp)
             )
         }
-
-        AnimatedVisibility(
-            visible = expanded,
-            enter = fadeIn() + slideInHorizontally { it },
-            exit = fadeOut() + slideOutHorizontally { it },
-            modifier = Modifier
-                .align(Alignment.CenterEnd)
-                .padding(end = 8.dp)
-        ) {
-            Column(
-                modifier = Modifier
-                    .width(198.dp)
-                    .shadow(16.dp, RoundedCornerShape(CherryDimens.RadiusXl))
-                    .clip(RoundedCornerShape(CherryDimens.RadiusXl))
-                    .background(palette.card)
-                    .border(
-                        1.dp,
-                        palette.borderStrong.copy(alpha = 0.5f),
-                        RoundedCornerShape(CherryDimens.RadiusXl)
-                    )
-                    .padding(8.dp),
-                verticalArrangement = Arrangement.spacedBy(3.dp)
+        CherryOptionMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 8.dp, end = 6.dp, top = 2.dp, bottom = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "筛选",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.foregroundTertiary
-                    )
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        text = "${counts[ClipFilter.ALL] ?: 0} 条",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.foregroundTertiary
-                    )
-                }
-
-                ClipFilter.entries.forEach { filter ->
-                    FilterTabRow(
-                        filter = filter,
-                        count = counts[filter] ?: 0,
-                        selected = filter == selected,
-                        onClick = {
-                            onSelect(filter)
-                            expanded = false
-                        }
-                    )
-                }
-
-                CherryHairlineDivider(modifier = Modifier.padding(vertical = 3.dp))
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(CherryDimens.RadiusMd))
-                        .clickable {
-                            expanded = false
-                            onNewClip()
-                        }
-                        .padding(horizontal = 10.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Add,
-                        contentDescription = null,
-                        tint = palette.primary,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "新建记录",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = palette.primary,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
+                Text("筛选", style = MaterialTheme.typography.labelMedium, color = palette.mutedForeground)
+                Spacer(Modifier.weight(1f))
+                Text("${counts[ClipFilter.ALL] ?: 0} 条", style = MaterialTheme.typography.labelSmall, color = palette.mutedForeground)
             }
-        }
-
-        // 收起态：右侧居中的悬浮入口
-        if (!expanded) {
-            Column(
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .padding(end = 8.dp)
-                    .shadow(10.dp, railShape)
-                    .clip(railShape)
-                    .background(palette.card.copy(alpha = 0.96f))
-                    .border(1.dp, palette.borderStrong.copy(alpha = 0.45f), railShape)
-                    .clickable { expanded = true }
-                    .padding(horizontal = 9.dp, vertical = 8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                val activeColor = if (selected == ClipFilter.ALL) palette.mutedForeground else palette.primary
-                Icon(
-                    imageVector = Icons.Rounded.FilterList,
-                    contentDescription = "展开筛选项",
-                    tint = activeColor,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    text = selected.label,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = activeColor,
-                    fontWeight = if (selected == ClipFilter.ALL) FontWeight.Normal else FontWeight.SemiBold,
-                    maxLines = 1
+            ClipFilter.entries.forEach { filter ->
+                CherryOptionMenuItem(
+                    label = "${filter.label} · ${counts[filter] ?: 0}",
+                    selected = selected == filter,
+                    onClick = { onSelect(filter) }
                 )
             }
+            CherryHairlineDivider(Modifier.padding(vertical = 4.dp))
+            CherryOptionMenuItem(
+                label = "新建记录",
+                onClick = onNewClip,
+                leadingIcon = { Icon(Icons.Rounded.Add, contentDescription = null, tint = palette.primary) }
+            )
         }
-    }
-}
-
-@Composable
-private fun FilterTabRow(
-    filter: ClipFilter,
-    count: Int,
-    selected: Boolean,
-    onClick: () -> Unit
-) {
-    val palette = CherryTheme.palette
-    val bg = if (selected) palette.foreground else Color.Transparent
-    val fg = if (selected) {
-        if (palette.isDark) Color(0xFF000000) else Color(0xFFFFFFFF)
-    } else {
-        palette.foreground
-    }
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(CherryDimens.RadiusMd))
-            .background(bg)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = filter.label,
-            style = MaterialTheme.typography.labelMedium,
-            color = fg,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
-        )
-        Spacer(Modifier.weight(1f))
-        Text(
-            text = count.toString(),
-            style = MaterialTheme.typography.labelSmall,
-            color = if (selected) fg.copy(alpha = 0.72f) else palette.foregroundTertiary
-        )
     }
 }
 
@@ -371,8 +408,7 @@ fun CherryTagBadge(
 ) {
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(CherryDimens.RadiusFull))
-            .background(bgColor)
+            .background(bgColor, CherryShapes.Pill)
             .padding(horizontal = 8.dp, vertical = 2.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -411,12 +447,283 @@ fun CherrySectionCard(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(CherryDimens.RadiusXl))
+            .clip(CherryShapes.Section)
             .background(palette.card)
-            .border(1.dp, palette.border, RoundedCornerShape(CherryDimens.RadiusXl))
+            .border(1.dp, palette.borderSubtle, CherryShapes.Section)
     ) {
         content()
     }
+}
+
+/**
+ * 参照 Cherry Studio Mobile `packages/ui/src/components/section/section.tsx` 实现的分组容器：
+ * - 组块头部标题 (`SectionHeader`) 位于卡片上方。
+ * - 行与行之间的分割线自动按是否有前置图标缩进，且在按压某行时平滑隐藏相邻分割线。
+ */
+private class SectionPressScope(
+    val onRowPressed: (Int, Boolean) -> Unit,
+    val isSeparatorHiddenAfter: (Int) -> Boolean
+)
+
+private val LocalSectionScope = staticCompositionLocalOf<SectionPressScope?> { null }
+
+@Composable
+fun CherrySectionGroup(
+    title: String? = null,
+    footer: String? = null,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val palette = CherryTheme.palette
+    var pressedIndex by remember { mutableIntStateOf(-1) }
+    val scope = remember {
+        SectionPressScope(
+            onRowPressed = { index, isPressed ->
+                pressedIndex = if (isPressed) index else if (pressedIndex == index) -1 else pressedIndex
+            },
+            isSeparatorHiddenAfter = { index ->
+                pressedIndex == index || pressedIndex == index + 1
+            }
+        )
+    }
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        if (title != null) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelMedium,
+                color = palette.mutedForeground,
+                modifier = Modifier.padding(start = 12.dp, bottom = 6.dp)
+            )
+        }
+        CherrySectionCard {
+            CompositionLocalProvider(LocalSectionScope provides scope) {
+                Column(modifier = Modifier.fillMaxWidth(), content = content)
+            }
+        }
+        if (footer != null) {
+            Text(
+                text = footer,
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.foregroundTertiary,
+                modifier = Modifier.padding(start = 12.dp, top = 6.dp)
+            )
+        }
+    }
+}
+
+@Composable
+fun CherrySectionDivider(
+    rowIndexBefore: Int,
+    hasLeadingIcon: Boolean = true
+) {
+    val palette = CherryTheme.palette
+    val scope = LocalSectionScope.current
+    val animEnabled = LocalAnimatorsEnabled.current
+    val hidden = scope?.isSeparatorHiddenAfter(rowIndexBefore) == true
+    val alpha by animateFloatAsState(
+        targetValue = if (hidden) 0f else 1f,
+        animationSpec = if (animEnabled) tween(120) else snap(),
+        label = "section-divider-alpha"
+    )
+    HorizontalDivider(
+        modifier = Modifier
+            .padding(start = if (hasLeadingIcon) 48.dp else 16.dp, end = 14.dp)
+            .graphicsLayer { this.alpha = alpha },
+        thickness = 1.dp,
+        color = palette.borderSubtle
+    )
+}
+
+@Composable
+fun CherrySectionRow(
+    rowIndex: Int,
+    icon: ImageVector,
+    title: String,
+    subtitle: String? = null,
+    tint: Color = CherryTheme.palette.foreground,
+    iconTint: Color = CherryTheme.palette.mutedForeground,
+    showChevron: Boolean = true,
+    onClick: () -> Unit
+) {
+    val palette = CherryTheme.palette
+    val scope = LocalSectionScope.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    if (scope != null) {
+        LaunchedEffect(pressed) {
+            scope.onRowPressed(rowIndex, pressed)
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(if (pressed) palette.foreground.copy(alpha = 0.05f) else Color.Transparent)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick
+            )
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(14.dp))
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, color = tint)
+            if (subtitle != null) {
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = palette.mutedForeground)
+            }
+        }
+        if (showChevron) {
+            Spacer(Modifier.width(8.dp))
+            Icon(
+                Icons.Rounded.ChevronRight,
+                contentDescription = null,
+                tint = palette.foregroundTertiary,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+    }
+}
+
+@Composable
+fun CherrySectionSwitchRow(
+    rowIndex: Int,
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val palette = CherryTheme.palette
+    val scope = LocalSectionScope.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    if (scope != null) {
+        LaunchedEffect(pressed) {
+            scope.onRowPressed(rowIndex, pressed)
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(if (pressed) palette.foreground.copy(alpha = 0.05f) else Color.Transparent)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Switch,
+                onClick = { onCheckedChange(!checked) }
+            )
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, contentDescription = null, tint = palette.mutedForeground, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(14.dp))
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, color = palette.foreground)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = palette.mutedForeground)
+        }
+        Spacer(Modifier.width(10.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = palette.controlActive,
+                uncheckedThumbColor = palette.mutedForeground,
+                uncheckedTrackColor = palette.secondary
+            )
+        )
+    }
+}
+
+/**
+ * 参照 Cherry Studio Mobile `packages/ui/src/components/tabs/tabs.ios.tsx` 实现的分段滑块 Tab：
+ * v1.5.0 使用 graphicsLayer { translationX } 在渲染层平移指示胶囊，切换主题零 Layout 重新测量。
+ */
+@Composable
+fun <T> CherrySegmentedTabs(
+    items: List<Pair<T, String>>,
+    selected: T,
+    onSelect: (T) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = CherryTheme.palette
+    val animEnabled = LocalAnimatorsEnabled.current
+    val density = LocalDensity.current
+    val selectedIndex = items.indexOfFirst { it.first == selected }.coerceAtLeast(0)
+
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(38.dp)
+            .clip(CherryShapes.Pill)
+            .background(palette.secondary)
+            .padding(3.dp)
+    ) {
+        val segmentWidth = if (items.isNotEmpty()) maxWidth / items.size else 0.dp
+        val segmentWidthPx = remember(density, segmentWidth) { with(density) { segmentWidth.toPx() } }
+        val indicatorTx by animateFloatAsState(
+            targetValue = segmentWidthPx * selectedIndex,
+            animationSpec = if (animEnabled) tween(CherryMotion.BASE, easing = CherryMotion.MenuExit) else snap(),
+            label = "segmented-indicator-tx"
+        )
+        if (items.isNotEmpty()) {
+            Box(
+                modifier = Modifier
+                    .graphicsLayer { translationX = indicatorTx }
+                    .width(segmentWidth)
+                    .fillMaxHeight()
+                    .background(palette.card, CherryShapes.Pill)
+                    .border(0.5.dp, palette.borderSubtle, CherryShapes.Pill)
+            )
+        }
+        Row(modifier = Modifier.fillMaxSize()) {
+            items.forEach { (value, label) ->
+                val isSelected = value == selected
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clip(CherryShapes.Pill)
+                        .semantics { this.selected = isSelected }
+                        .cherryPressFeedback(pressedAlpha = 0.72f, role = Role.Tab) { onSelect(value) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    SegmentedTabLabel(
+                        label = label,
+                        selected = isSelected,
+                        animEnabled = animEnabled
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SegmentedTabLabel(
+    label: String,
+    selected: Boolean,
+    animEnabled: Boolean
+) {
+    val palette = CherryTheme.palette
+    val textColor by animateColorAsState(
+        targetValue = if (selected) palette.foreground else palette.mutedForeground,
+        animationSpec = if (animEnabled) tween(160) else snap(),
+        label = "segmented-text-color"
+    )
+    BasicText(
+        text = label,
+        style = MaterialTheme.typography.labelMedium,
+        color = { textColor },
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+    )
 }
 
 @Composable
@@ -447,8 +754,7 @@ fun CherryEmptyState(
         Box(
             modifier = Modifier
                 .size(56.dp)
-                .clip(CircleShape)
-                .background(palette.secondary),
+                .background(palette.secondary, CircleShape),
             contentAlignment = Alignment.Center
         ) {
             Icon(
@@ -476,10 +782,10 @@ fun CherryEmptyState(
             Spacer(Modifier.height(16.dp))
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(CherryDimens.RadiusFull))
+                    .clip(CherryShapes.Pill)
                     .background(palette.primary)
-                    .clickable(onClick = onAction)
-                    .padding(horizontal = 18.dp, vertical = 9.dp)
+                    .cherryPressFeedback { onAction() }
+                    .padding(horizontal = 18.dp, vertical = 10.dp)
             ) {
                 Text(
                     text = actionLabel,
@@ -500,22 +806,21 @@ fun CherryToastCapsule(
     val palette = CherryTheme.palette
     AnimatedVisibility(
         visible = message != null,
-        enter = fadeIn() + slideInVertically { it / 2 },
-        exit = fadeOut() + slideOutVertically { it / 2 },
+        enter = fadeIn(CherryMotion.Nudge) + slideInVertically(CherryMotion.NudgeSlide) { it / 2 },
+        exit = fadeOut(CherryMotion.Nudge) + slideOutVertically(CherryMotion.NudgeSlide) { it / 2 },
         modifier = modifier
     ) {
         Row(
             modifier = Modifier
-                .clip(RoundedCornerShape(CherryDimens.RadiusFull))
-                .background(if (palette.isDark) Color(0xFF262626) else Color(0xFF171717))
-                .border(1.dp, Color(0x26FFFFFF), RoundedCornerShape(CherryDimens.RadiusFull))
+                .background(if (palette.isDark) Color(0xFF262626) else Color(0xFF171717), CherryShapes.Pill)
+                .border(1.dp, Color(0x26FFFFFF), CherryShapes.Pill)
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(
                 imageVector = Icons.Rounded.CheckCircle,
                 contentDescription = null,
-                tint = Color(0xFF28C96D),
+                tint = palette.controlActive,
                 modifier = Modifier.size(16.dp)
             )
             Spacer(Modifier.width(8.dp))

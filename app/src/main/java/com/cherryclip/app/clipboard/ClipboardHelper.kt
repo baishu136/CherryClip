@@ -14,8 +14,8 @@ import java.io.File
 object ClipboardHelper {
 
     sealed class ClipboardReadResult {
-        data class Text(val value: String) : ClipboardReadResult()
-        data class ImageUri(val uri: Uri) : ClipboardReadResult()
+        data class Text(val value: String, val timestamp: Long = 0L) : ClipboardReadResult()
+        data class ImageUri(val uri: Uri, val timestamp: Long = 0L) : ClipboardReadResult()
         data object Empty : ClipboardReadResult()
     }
 
@@ -28,18 +28,30 @@ object ClipboardHelper {
 
         val item = clip.getItemAt(0)
         val mimeDesc = clip.description
+        val timestamp = mimeDesc?.timestamp ?: 0L
         val uri = item.uri
         if (uri != null && mimeDesc != null && (0 until mimeDesc.mimeTypeCount).any {
                 mimeDesc.getMimeType(it).startsWith("image/")
             }) {
-            return ClipboardReadResult.ImageUri(uri)
+            return ClipboardReadResult.ImageUri(uri, timestamp)
         }
 
         val text = item.coerceToText(context)?.toString()
         if (!text.isNullOrBlank()) {
-            return ClipboardReadResult.Text(text)
+            return ClipboardReadResult.Text(text, timestamp)
         }
         return ClipboardReadResult.Empty
+    }
+
+    /** 读取当前系统剪贴板时间戳（API 26+），用于跨进程启动区分本应用已处理条目与外部新复制条目。 */
+    fun currentClipboardTimestamp(context: Context): Long {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return 0L
+        return cm.primaryClipDescription?.timestamp ?: 0L
+    }
+
+    /** 判断剪贴板内容 URI 是否由 CherryClip 自身 FileProvider 发出，避免剪切图片后焦点恢复时自我重复导入。 */
+    fun isOwnFileProviderUri(context: Context, uri: Uri): Boolean {
+        return uri.scheme == "content" && uri.authority == "${context.packageName}.fileprovider"
     }
 
     fun copyText(
@@ -66,6 +78,29 @@ object ClipboardHelper {
         val clip = ClipData.newUri(context.contentResolver, "CherryClip Image", uri)
         cm.setPrimaryClip(clip)
         return true
+    }
+
+    /** 剪切图片时先将文件拷贝至 FileProvider 已授权的 cacheDir 临时区，确保原条目删除后系统剪贴板仍可粘贴。 */
+    fun copyImageStaged(context: Context, imagePath: String): Boolean {
+        val src = File(imagePath)
+        if (!src.exists()) return false
+        val stagedDir = File(context.cacheDir, "cut_images").apply { if (!exists()) mkdirs() }
+        val now = System.currentTimeMillis()
+        stagedDir.listFiles()?.forEach { old ->
+            if (now - old.lastModified() > 24L * 3600L * 1000L) {
+                runCatching { old.delete() }
+            }
+        }
+        val ext = src.extension.ifBlank { "png" }
+        val dst = File(stagedDir, "cut_${now}_${src.nameWithoutExtension.take(12)}.$ext")
+        val copied = runCatching {
+            src.inputStream().use { input ->
+                dst.outputStream().use { output -> input.copyTo(output) }
+            }
+            true
+        }.getOrDefault(false)
+        if (!copied) return false
+        return copyImage(context, dst.absolutePath)
     }
 
     fun shareText(context: Context, text: String) {

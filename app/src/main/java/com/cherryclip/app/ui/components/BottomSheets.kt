@@ -1,7 +1,6 @@
 package com.cherryclip.app.ui.components
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -26,7 +25,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoFixHigh
-import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -51,25 +49,26 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.cherryclip.app.data.ClipImageCache
 import com.cherryclip.app.model.ClipItem
-import com.cherryclip.app.model.ClipSnippet
 import com.cherryclip.app.model.ClipType
 import com.cherryclip.app.model.QrCodeGenerator
 import com.cherryclip.app.model.TextTransformers
 import com.cherryclip.app.ui.theme.CherryDimens
+import com.cherryclip.app.ui.theme.CherryShapes
 import com.cherryclip.app.ui.theme.CherryTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
-import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -81,11 +80,11 @@ fun ClipDetailAndToolboxSheet(
     onCopyImage: (String) -> Unit,
     onShare: (ClipItem) -> Unit,
     onShowQr: (String) -> Unit,
-    onSaveAsSnippet: (String, String) -> Unit,
     onDelete: (String) -> Unit,
     onShowMessage: (String) -> Unit
 ) {
     val palette = CherryTheme.palette
+    val locale = LocalConfiguration.current.locales[0]
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var titleText by remember(item.id) { mutableStateOf(item.title) }
@@ -115,7 +114,7 @@ fun ClipDetailAndToolboxSheet(
                 ClipTypeBadge(item.type)
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(item.createdAt)),
+                    text = SimpleDateFormat("yyyy-MM-dd HH:mm", locale).format(Date(item.createdAt)),
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.foregroundTertiary
                 )
@@ -123,11 +122,6 @@ fun ClipDetailAndToolboxSheet(
                 if (item.imagePath == null) {
                     IconButton(onClick = { onShowQr(contentText) }) {
                         Icon(Icons.Rounded.QrCode2, contentDescription = "生成二维码", tint = palette.mutedForeground)
-                    }
-                    IconButton(onClick = {
-                        onSaveAsSnippet(titleText.ifBlank { contentText.take(16) }, contentText)
-                    }) {
-                        Icon(Icons.Rounded.BookmarkAdd, contentDescription = "存为常用片段", tint = palette.mutedForeground)
                     }
                 }
                 IconButton(onClick = { onShare(item.copy(content = contentText)) }) {
@@ -161,24 +155,19 @@ fun ClipDetailAndToolboxSheet(
             Spacer(Modifier.height(12.dp))
 
             if (item.imagePath != null) {
-                val bitmap by produceState<Bitmap?>(null, item.imagePath) {
-                    value = withContext(Dispatchers.IO) {
-                        runCatching {
-                            val file = File(item.imagePath)
-                            if (file.exists()) BitmapFactory.decodeFile(file.absolutePath) else null
-                        }.getOrNull()
-                    }
+                val bitmap by produceState<ImageBitmap?>(null, item.imagePath) {
+                    value = ClipImageCache.loadSampled(item.imagePath, 1080, 720)
                 }
                 if (bitmap != null) {
                     Image(
-                        bitmap = bitmap!!.asImageBitmap(),
+                        bitmap = bitmap!!,
                         contentDescription = titleText,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(max = 280.dp)
-                            .clip(RoundedCornerShape(CherryDimens.RadiusLg))
-                            .background(palette.codeBlock)
+                            .clip(CherryShapes.Card)
+                            .background(if (palette.isDark) palette.surfaceElevated else palette.codeBlock)
                     )
                 }
             } else {
@@ -420,101 +409,6 @@ fun NewClipSheet(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SnippetEditorSheet(
-    initial: ClipSnippet?,
-    onDismiss: () -> Unit,
-    onSave: (ClipSnippet) -> Unit
-) {
-    val palette = CherryTheme.palette
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var title by remember(initial) { mutableStateOf(initial?.title ?: "") }
-    var category by remember(initial) { mutableStateOf(initial?.category ?: "常用") }
-    var content by remember(initial) { mutableStateOf(initial?.content ?: "") }
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = palette.card,
-        contentColor = palette.foreground,
-        shape = RoundedCornerShape(topStart = CherryDimens.RadiusSheet, topEnd = CherryDimens.RadiusSheet)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .navigationBarsPadding()
-                .padding(bottom = 20.dp)
-        ) {
-            Text(
-                text = if (initial == null) "新建常用片段" else "编辑常用片段",
-                style = MaterialTheme.typography.titleMedium,
-                color = palette.foreground
-            )
-            Spacer(Modifier.height(12.dp))
-            CherryOutlinedField(
-                value = title,
-                onValueChange = { title = it },
-                label = "片段名称（例如 收货地址 / 邮箱签名）",
-                singleLine = true
-            )
-            Spacer(Modifier.height(10.dp))
-            CherryOutlinedField(
-                value = category,
-                onValueChange = { category = it },
-                label = "分类",
-                singleLine = true
-            )
-            Spacer(Modifier.height(10.dp))
-            Text("插入动态变量（点击添加）：", style = MaterialTheme.typography.labelSmall, color = palette.mutedForeground)
-            Spacer(Modifier.height(6.dp))
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                listOf("{{date}}", "{{time}}", "{{datetime}}", "{{weekday}}", "{{clipboard}}", "{{uuid}}").forEach { token ->
-                    ToolChip(token) { content += token }
-                }
-            }
-            Spacer(Modifier.height(10.dp))
-            CherryOutlinedField(
-                value = content,
-                onValueChange = { content = it },
-                label = "片段正文",
-                minLines = 4,
-                maxLines = 8
-            )
-            Spacer(Modifier.height(16.dp))
-            val canSave = title.isNotBlank() && content.isNotBlank()
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(CherryDimens.RadiusFull))
-                    .background(if (canSave) palette.primary else palette.secondary)
-                    .clickable(enabled = canSave) {
-                        val next = (initial ?: ClipSnippet(title = "", content = "")).copy(
-                            title = title.trim(),
-                            category = category.trim().ifBlank { "常用" },
-                            content = content
-                        )
-                        onSave(next)
-                        onDismiss()
-                    }
-                    .padding(vertical = 13.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = "保存片段",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (canSave) palette.primaryForeground else palette.foregroundTertiary,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
 fun MergeCopySheet(
     selectedItems: List<ClipItem>,
     onDismiss: () -> Unit,
@@ -581,7 +475,7 @@ fun MergeCopySheet(
                     .fillMaxWidth()
                     .heightIn(min = 90.dp, max = 200.dp)
                     .clip(RoundedCornerShape(CherryDimens.RadiusMd))
-                    .background(palette.codeBlock)
+                    .background(if (palette.isDark) palette.surfaceElevated else palette.codeBlock)
                     .border(1.dp, palette.border, RoundedCornerShape(CherryDimens.RadiusMd))
                     .verticalScroll(rememberScrollState())
                     .padding(12.dp)

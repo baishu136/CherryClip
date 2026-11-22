@@ -1,5 +1,14 @@
 <resources>
     <style name="Theme.CherryClip" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/cherry_window_background</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+
+    <style name="Theme.CherryClip.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/cherry_window_background</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_cherry_splash</item>
+        <item name="postSplashScreenTheme">@style/Theme.CherryClip</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
@@ -9,7 +18,8 @@
         <item name="android:windowBackground">@android:color/transparent</item>
         <item name="android:windowContentOverlay">@null</item>
         <item name="android:windowNoTitle">true</item>
-        <item name="android:backgroundDimEnabled">true</item>
-        <item name="android:backgroundDimAmount">0.40</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
 </resources>

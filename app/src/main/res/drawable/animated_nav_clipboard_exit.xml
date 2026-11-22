@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<animated-vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt">
+    <aapt:attr name="android:drawable">
+        <vector
+            android:width="24dp"
+            android:height="24dp"
+            android:viewportWidth="24"
+            android:viewportHeight="24">
+            <group
+                android:name="board_group"
+                android:pivotX="12"
+                android:pivotY="13">
+                <path
+                    android:name="board"
+                    android:pathData="M6.5,5.5 L17.5,5.5 Q19.5,5.5 19.5,7.5 L19.5,19 Q19.5,21 17.5,21 L6.5,21 Q4.5,21 4.5,19 L4.5,7.5 Q4.5,5.5 6.5,5.5 Z"
+                    android:strokeColor="#000000"
+                    android:strokeLineCap="round"
+                    android:strokeLineJoin="round"
+                    android:strokeWidth="1.8" />
+                <path
+                    android:name="lines"
+                    android:pathData="M8.5,11.2 L15.5,11.2 M8.5,15.2 L13.2,15.2"
+                    android:strokeColor="#000000"
+                    android:strokeLineCap="round"
+                    android:strokeWidth="1.8" />
+            </group>
+            <group
+                android:name="clip_group"
+                android:pivotX="12"
+                android:pivotY="4.5">
+                <path
+                    android:name="clip"
+                    android:pathData="M9.5,3 L14.5,3 Q15.5,3 15.5,4 L15.5,5.8 L8.5,5.8 L8.5,4 Q8.5,3 9.5,3 Z"
+                    android:strokeColor="#000000"
+                    android:strokeLineJoin="round"
+                    android:strokeWidth="1.8" />
+            </group>
+        </vector>
+    </aapt:attr>
+    <target android:name="board_group">
+        <aapt:attr name="android:animation">
+            <set android:ordering="together">
+                <objectAnimator
+                    android:duration="180"
+                    android:interpolator="@android:interpolator/fast_out_slow_in"
+                    android:propertyName="scaleX"
+                    android:valueFrom="1.05"
+                    android:valueTo="1.0"
+                    android:valueType="floatType" />
+                <objectAnimator
+                    android:duration="180"
+                    android:interpolator="@android:interpolator/fast_out_slow_in"
+                    android:propertyName="scaleY"
+                    android:valueFrom="1.05"
+                    android:valueTo="1.0"
+                    android:valueType="floatType" />
+            </set>
+        </aapt:attr>
+    </target>
+</animated-vector>

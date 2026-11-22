@@ -1,9 +1,13 @@
 package com.cherryclip.app
 
 import android.Manifest
+import android.animation.ValueAnimator
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
+import android.view.View
+import android.view.animation.PathInterpolator
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -12,21 +16,18 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,28 +36,31 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.lifecycle.lifecycleScope
 import com.cherryclip.app.clipboard.ClipboardHelper
 import com.cherryclip.app.clipboard.ClipboardMonitorService
 import com.cherryclip.app.data.ClipRepository
+import com.cherryclip.app.model.AppSettings
 import com.cherryclip.app.model.ClipItem
-import com.cherryclip.app.model.ClipSnippet
 import com.cherryclip.app.model.ClipType
 import com.cherryclip.app.model.MainTab
-import com.cherryclip.app.model.TextTransformers
+import com.cherryclip.app.ui.components.CherryAdaptiveNavScaffold
+import com.cherryclip.app.ui.components.CherryPageHost
 import com.cherryclip.app.ui.components.CherryToastCapsule
 import com.cherryclip.app.ui.components.ClipDetailAndToolboxSheet
 import com.cherryclip.app.ui.components.MergeCopySheet
 import com.cherryclip.app.ui.components.NewClipSheet
 import com.cherryclip.app.ui.components.QrCodeSheet
-import com.cherryclip.app.ui.components.SnippetEditorSheet
 import com.cherryclip.app.ui.screens.AppLockScreen
 import com.cherryclip.app.ui.screens.HomeScreen
 import com.cherryclip.app.ui.screens.SettingsScreen
-import com.cherryclip.app.ui.screens.SnippetsScreen
 import com.cherryclip.app.ui.theme.CherryClipTheme
 import com.cherryclip.app.ui.theme.CherryTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -64,10 +68,32 @@ import java.util.Locale
 class MainActivity : ComponentActivity() {
 
     private lateinit var repository: ClipRepository
-    private var lastAutoCapturedText: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val launchTime = SystemClock.uptimeMillis()
+        val splash = if (savedInstanceState == null) installSplashScreen() else {
+            setTheme(R.style.Theme_CherryClip)
+            null
+        }
         super.onCreate(savedInstanceState)
+        splash?.setKeepOnScreenCondition {
+            ValueAnimator.areAnimatorsEnabled() && SystemClock.uptimeMillis() - launchTime < 500L
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            splash?.setOnExitAnimationListener { provider ->
+                if (!ValueAnimator.areAnimatorsEnabled()) {
+                    provider.remove()
+                } else {
+                    val content = findViewById<View>(android.R.id.content)
+                    content.translationY = 16f * resources.displayMetrics.density
+                    content.animate().translationY(0f).setDuration(400L)
+                        .setInterpolator(PathInterpolator(0f, 0f, 0.2f, 1f)).start()
+                    provider.view.animate().alpha(0f).setDuration(400L)
+                        .setInterpolator(PathInterpolator(0.4f, 0f, 0.2f, 1f))
+                        .withEndAction { provider.remove(); content.translationY = 0f }.start()
+                }
+            }
+        }
         enableEdgeToEdge()
         repository = (application as CherryClipApp).repository
 
@@ -78,7 +104,13 @@ class MainActivity : ComponentActivity() {
         setContent {
             CherryClipRoot(
                 repository = repository,
-                onSyncClipboardNow = { syncClipboardNow(silentIfUnchanged = false) }
+                onSyncClipboardNow = { syncClipboardNow(silentIfUnchanged = false) },
+                onMarkClipboardHandled = { text ->
+                    repository.markClipboardTextHandled(
+                        rawText = text,
+                        clipTimestamp = ClipboardHelper.currentClipboardTimestamp(this)
+                    )
+                }
             )
         }
     }
@@ -95,18 +127,20 @@ class MainActivity : ComponentActivity() {
         var captured = false
         when (result) {
             is ClipboardHelper.ClipboardReadResult.Text -> {
-                if (!silentIfUnchanged || result.value != lastAutoCapturedText) {
-                    lastAutoCapturedText = result.value
+                if (!silentIfUnchanged || !repository.shouldSkipAutoCapture(result.value, result.timestamp)) {
+                    repository.markClipboardTextHandled(result.value, result.timestamp)
                     captured = true
-                    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                    lifecycleScope.launch(Dispatchers.IO) {
                         repository.addTextClip(result.value, fromAutoCapture = silentIfUnchanged)
                     }
                 }
             }
             is ClipboardHelper.ClipboardReadResult.ImageUri -> {
-                captured = true
-                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                    repository.addImageClip(result.uri)
+                if (!silentIfUnchanged || !ClipboardHelper.isOwnFileProviderUri(this, result.uri)) {
+                    captured = true
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        repository.addImageClip(result.uri)
+                    }
                 }
             }
             ClipboardHelper.ClipboardReadResult.Empty -> Unit
@@ -118,34 +152,33 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun CherryClipRoot(
     repository: ClipRepository,
-    onSyncClipboardNow: () -> Boolean
+    onSyncClipboardNow: () -> Boolean,
+    onMarkClipboardHandled: (String) -> Unit
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
-    val clips by repository.clips.collectAsState()
-    val snippets by repository.snippets.collectAsState()
     val settings by repository.settings.collectAsState()
     val isLocked by repository.isLocked.collectAsState()
 
-    var currentTab by remember { mutableStateOf(MainTab.HISTORY) }
+    var currentTab by rememberSaveable { mutableStateOf(MainTab.HISTORY) }
+    var isSelectionMode by remember { mutableStateOf(false) }
+    var historyReselectToken by remember { mutableIntStateOf(0) }
+    var settingsReselectToken by remember { mutableIntStateOf(0) }
     var toastMessage by remember { mutableStateOf<String?>(null) }
 
     var detailClip by remember { mutableStateOf<ClipItem?>(null) }
     var showNewClipSheet by remember { mutableStateOf(false) }
-    var editingSnippet by remember { mutableStateOf<ClipSnippet?>(null) }
-    var showSnippetEditor by remember { mutableStateOf(false) }
     var mergeTargets by remember { mutableStateOf<List<ClipItem>?>(null) }
     var qrContent by remember { mutableStateOf<String?>(null) }
 
-    fun showToast(msg: String) {
-        toastMessage = msg
-    }
-
-    fun triggerHaptic() {
-        if (settings.hapticFeedback) {
-            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+    val showToast = remember { { msg: String -> toastMessage = msg } }
+    val triggerHaptic = remember(haptic) {
+        {
+            if (repository.settings.value.hapticFeedback) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            }
         }
     }
 
@@ -156,20 +189,23 @@ private fun CherryClipRoot(
         }
     }
 
-    // SAF Export & Import Launchers
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
         if (uri != null) {
-            runCatching {
-                val json = repository.exportBackupJson()
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(json.toByteArray(Charsets.UTF_8))
+            scope.launch {
+                runCatching {
+                    val json = repository.exportBackupJsonAsync()
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(json.toByteArray(Charsets.UTF_8))
+                        }
+                    }
+                }.onSuccess {
+                    showToast("已导出备份文件")
+                }.onFailure {
+                    showToast("导出失败: ${it.message}")
                 }
-            }.onSuccess {
-                showToast("已导出备份文件")
-            }.onFailure {
-                showToast("导出失败: ${it.message}")
             }
         }
     }
@@ -180,12 +216,14 @@ private fun CherryClipRoot(
         if (uri != null) {
             scope.launch {
                 val readRes = runCatching {
-                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                        ?: throw IllegalStateException("无法读取文件")
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                            ?: throw IllegalStateException("无法读取文件")
+                    }
                 }
                 readRes.onSuccess { json ->
                     repository.importBackupJson(json)
-                        .onSuccess { (c, s) -> showToast("已恢复 $c 条记录与 $s 条片段") }
+                        .onSuccess { (c, _) -> showToast("已恢复 $c 条剪贴记录") }
                         .onFailure { showToast("恢复失败：文件格式无效") }
                 }.onFailure {
                     showToast("读取文件失败")
@@ -220,167 +258,100 @@ private fun CherryClipRoot(
             return@CherryClipTheme
         }
 
+        val onSelectTab = remember(triggerHaptic) {
+            { nextTab: MainTab ->
+                triggerHaptic()
+                isSelectionMode = false
+                currentTab = nextTab
+            }
+        }
+        val onReselectTab = remember<(MainTab) -> Unit>(triggerHaptic) {
+            { tab ->
+                triggerHaptic()
+                when (tab) {
+                    MainTab.HISTORY -> historyReselectToken++
+                    MainTab.SETTINGS -> settingsReselectToken++
+                }
+            }
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(palette.background)
-                .windowInsetsPadding(WindowInsets.safeDrawing)
         ) {
-            // 底部导航栏已移除：系统返回键从设置 / 片段页回到主页
             BackHandler(enabled = currentTab != MainTab.HISTORY) {
                 currentTab = MainTab.HISTORY
             }
 
-            when (currentTab) {
-                MainTab.HISTORY -> HomeScreen(
-                    clips = clips,
-                    onSyncClipboard = {
-                        triggerHaptic()
-                        val captured = onSyncClipboardNow()
-                        showToast(if (captured) "已同步当前剪贴板" else "当前剪贴板为空")
-                    },
-                    onCreateNew = { showNewClipSheet = true },
-                    onCopyClip = { item ->
-                        triggerHaptic()
-                        if (item.imagePath != null) {
-                            val ok = ClipboardHelper.copyImage(context, item.imagePath)
-                            if (ok) {
-                                scope.launch { repository.recordCopyUsage(item.id) }
-                                showToast("已复制图片到剪贴板")
-                            } else {
-                                showToast("图片文件不存在")
-                            }
-                        } else {
-                            ClipboardHelper.copyText(context, item.content, isSensitive = item.isSensitive)
-                            scope.launch { repository.recordCopyUsage(item.id) }
-                            showToast("已复制到剪贴板")
-                        }
-                    },
-                    onCopyText = { text ->
-                        triggerHaptic()
-                        ClipboardHelper.copyText(context, text)
-                        showToast("已复制: $text")
-                    },
-                    onQuickAction = { item ->
-                        when (item.type) {
-                            ClipType.URL -> if (!ClipboardHelper.openUrl(context, item.content)) showToast("无法打开链接")
-                            ClipType.PHONE -> ClipboardHelper.dialPhone(context, item.content)
-                            ClipType.EMAIL -> ClipboardHelper.sendEmail(context, item.content)
-                            else -> {
-                                ClipboardHelper.copyText(context, item.content)
-                                showToast("已复制到剪贴板")
-                            }
-                        }
-                    },
-                    onTogglePin = { id ->
-                        triggerHaptic()
-                        scope.launch { repository.togglePin(id) }
-                    },
-                    onOpenDetail = { item -> detailClip = item },
-                    onBatchPin = { ids, pinned ->
-                        scope.launch {
-                            repository.pinClips(ids, pinned)
-                            showToast("已置顶 ${ids.size} 项")
-                        }
-                    },
-                    onBatchDelete = { ids ->
-                        scope.launch {
-                            repository.deleteClips(ids)
-                            showToast("已删除 ${ids.size} 项")
-                        }
-                    },
-                    onBatchAddTag = { ids, tag ->
-                        scope.launch {
-                            repository.addTagToClips(ids, tag)
-                            showToast("已添加标签 #$tag")
-                        }
-                    },
-                    onOpenMergeSheet = { selected -> mergeTargets = selected },
-                    onOpenSettings = { currentTab = MainTab.SETTINGS }
-                )
+            CherryAdaptiveNavScaffold(
+                currentTab = currentTab,
+                navVisible = !(currentTab == MainTab.HISTORY && isSelectionMode),
+                historyReselectToken = historyReselectToken,
+                settingsReselectToken = settingsReselectToken,
+                onSelectTab = onSelectTab,
+                onReselectTab = onReselectTab
+            ) { isWideRail ->
+                CherryPageHost(
+                    selected = currentTab,
+                    isWideRail = isWideRail
+                ) { displayedTab ->
+                    when (displayedTab) {
+                        MainTab.HISTORY -> HomeRoute(
+                            repository = repository,
+                            isWideRail = isWideRail,
+                            reselectSignal = historyReselectToken,
+                            onSelectionModeChange = { isSelectionMode = it },
+                            onSyncClipboardNow = onSyncClipboardNow,
+                            onMarkClipboardHandled = onMarkClipboardHandled,
+                            onCreateNew = { showNewClipSheet = true },
+                            onOpenDetail = { detailClip = it },
+                            onOpenMergeSheet = { mergeTargets = it },
+                            onShowToast = showToast,
+                            onTriggerHaptic = triggerHaptic
+                        )
 
-                MainTab.SNIPPETS -> SnippetsScreen(
-                    snippets = snippets,
-                    onBack = { currentTab = MainTab.HISTORY },
-                    onCopySnippet = { snippet ->
-                        triggerHaptic()
-                        val sysClip = (ClipboardHelper.readCurrentClipboard(context) as? ClipboardHelper.ClipboardReadResult.Text)?.value.orEmpty()
-                        val expanded = TextTransformers.expandSnippetTemplate(snippet.content, sysClip)
-                        ClipboardHelper.copyText(context, expanded)
-                        scope.launch { repository.incrementSnippetUsage(snippet.id) }
-                        showToast("已复制「${snippet.title}」")
-                    },
-                    onToggleFavorite = { id ->
-                        scope.launch { repository.toggleSnippetFavorite(id) }
-                    },
-                    onNewSnippet = {
-                        editingSnippet = null
-                        showSnippetEditor = true
-                    },
-                    onEditSnippet = { snippet ->
-                        editingSnippet = snippet
-                        showSnippetEditor = true
-                    },
-                    onDeleteSnippet = { id ->
-                        scope.launch {
-                            repository.deleteSnippet(id)
-                            showToast("已删除片段")
-                        }
+                        MainTab.SETTINGS -> SettingsRoute(
+                            repository = repository,
+                            settings = settings,
+                            isWideRail = isWideRail,
+                            reselectSignal = settingsReselectToken,
+                            onToggleForegroundService = { enable ->
+                                if (enable) {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                                    ) {
+                                        notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    } else {
+                                        repository.updateSettings { it.copy(foregroundServiceEnabled = true) }
+                                        ClipboardMonitorService.start(context)
+                                        showToast("已开启常驻快捷通知栏")
+                                    }
+                                } else {
+                                    repository.updateSettings { it.copy(foregroundServiceEnabled = false) }
+                                    ClipboardMonitorService.stop(context)
+                                    showToast("已关闭常驻通知栏")
+                                }
+                            },
+                            onExportBackup = {
+                                val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.getDefault()).format(Date())
+                                exportLauncher.launch("cherryclip_backup_$stamp.json")
+                            },
+                            onImportBackup = {
+                                importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                            },
+                            onShowToast = showToast
+                        )
                     }
-                )
-
-                MainTab.SETTINGS -> SettingsScreen(
-                    settings = settings,
-                    clipCount = clips.size,
-                    snippetCount = snippets.size,
-                    onBack = { currentTab = MainTab.HISTORY },
-                    onOpenSnippets = { currentTab = MainTab.SNIPPETS },
-                    onUpdateSettings = { transform -> repository.updateSettings(transform) },
-                    onToggleForegroundService = { enable ->
-                        if (enable) {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                            ) {
-                                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                            } else {
-                                repository.updateSettings { it.copy(foregroundServiceEnabled = true) }
-                                ClipboardMonitorService.start(context)
-                                showToast("已开启常驻快捷通知栏")
-                            }
-                        } else {
-                            repository.updateSettings { it.copy(foregroundServiceEnabled = false) }
-                            ClipboardMonitorService.stop(context)
-                            showToast("已关闭常驻通知栏")
-                        }
-                    },
-                    onSetPinLock = { pin ->
-                        repository.setPinLock(pin)
-                        showToast(if (pin == null) "已关闭 PIN 锁" else "PIN 锁已更新")
-                    },
-                    onLockNow = { repository.lockNowIfEnabled() },
-                    onClearUnpinned = {
-                        scope.launch {
-                            repository.clearUnpinned()
-                            showToast("已清空未置顶记录")
-                        }
-                    },
-                    onExportBackup = {
-                        val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.getDefault()).format(Date())
-                        exportLauncher.launch("cherryclip_backup_$stamp.json")
-                    },
-                    onImportBackup = {
-                        importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
-                    }
-                )
+                }
             }
 
-            // Crisp floating toast
             CherryToastCapsule(
                 message = toastMessage,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
-                    .padding(bottom = 24.dp)
+                    .padding(bottom = 86.dp)
             )
         }
 
@@ -398,6 +369,7 @@ private fun CherryClipRoot(
                 onCopy = { text ->
                     triggerHaptic()
                     ClipboardHelper.copyText(context, text, isSensitive = item.isSensitive)
+                    onMarkClipboardHandled(text)
                     scope.launch { repository.recordCopyUsage(item.id) }
                     showToast("已复制到剪贴板")
                 },
@@ -411,19 +383,13 @@ private fun CherryClipRoot(
                     else ClipboardHelper.shareText(context, target.content)
                 },
                 onShowQr = { text -> qrContent = text },
-                onSaveAsSnippet = { title, content ->
-                    scope.launch {
-                        repository.upsertSnippet(ClipSnippet(title = title, content = content, category = "收藏"))
-                        showToast("已存为常用片段")
-                    }
-                },
                 onDelete = { id ->
                     scope.launch {
                         repository.deleteClips(listOf(id))
                         showToast("已删除记录")
                     }
                 },
-                onShowMessage = { msg -> showToast(msg) }
+                onShowMessage = showToast
             )
         }
 
@@ -442,19 +408,6 @@ private fun CherryClipRoot(
             )
         }
 
-        if (showSnippetEditor) {
-            SnippetEditorSheet(
-                initial = editingSnippet,
-                onDismiss = { showSnippetEditor = false },
-                onSave = { snippet ->
-                    scope.launch {
-                        repository.upsertSnippet(snippet)
-                        showToast("已保存常用片段")
-                    }
-                }
-            )
-        }
-
         mergeTargets?.let { items ->
             MergeCopySheet(
                 selectedItems = items,
@@ -462,6 +415,7 @@ private fun CherryClipRoot(
                 onMergeCopy = { merged, saveAsNew ->
                     triggerHaptic()
                     ClipboardHelper.copyText(context, merged)
+                    onMarkClipboardHandled(merged)
                     if (saveAsNew) {
                         scope.launch { repository.addTextClip(merged, title = "合并剪贴内容") }
                     }
@@ -476,9 +430,228 @@ private fun CherryClipRoot(
                 onDismiss = { qrContent = null },
                 onCopy = {
                     ClipboardHelper.copyText(context, it)
+                    onMarkClipboardHandled(it)
                     showToast("已复制文本")
                 }
             )
         }
     }
+}
+
+@Composable
+private fun HomeRoute(
+    repository: ClipRepository,
+    isWideRail: Boolean,
+    reselectSignal: Int,
+    onSelectionModeChange: (Boolean) -> Unit,
+    onSyncClipboardNow: () -> Boolean,
+    onMarkClipboardHandled: (String) -> Unit,
+    onCreateNew: () -> Unit,
+    onOpenDetail: (ClipItem) -> Unit,
+    onOpenMergeSheet: (List<ClipItem>) -> Unit,
+    onShowToast: (String) -> Unit,
+    onTriggerHaptic: () -> Unit
+) {
+    val clips by repository.clips.collectAsState()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val handleSync = remember(onTriggerHaptic, onSyncClipboardNow, onShowToast) {
+        {
+            onTriggerHaptic()
+            val captured = onSyncClipboardNow()
+            onShowToast(if (captured) "已同步当前剪贴板" else "当前剪贴板为空")
+        }
+    }
+    val handleCopyClip = remember(repository, context, scope, onTriggerHaptic, onMarkClipboardHandled, onShowToast) {
+        { item: ClipItem ->
+            onTriggerHaptic()
+            if (item.imagePath != null) {
+                val ok = ClipboardHelper.copyImage(context, item.imagePath)
+                if (ok) {
+                    scope.launch { repository.recordCopyUsage(item.id) }
+                    onShowToast("已复制图片到剪贴板")
+                } else {
+                    onShowToast("图片文件不存在")
+                }
+            } else {
+                ClipboardHelper.copyText(context, item.content, isSensitive = item.isSensitive)
+                onMarkClipboardHandled(item.content)
+                scope.launch { repository.recordCopyUsage(item.id) }
+                onShowToast("已复制到剪贴板")
+            }
+        }
+    }
+    val handleCopyText = remember(context, onTriggerHaptic, onMarkClipboardHandled, onShowToast) {
+        { text: String ->
+            onTriggerHaptic()
+            ClipboardHelper.copyText(context, text)
+            onMarkClipboardHandled(text)
+            onShowToast("已复制: $text")
+        }
+    }
+    val handleQuickAction = remember<(ClipItem) -> Unit>(context, onMarkClipboardHandled, onShowToast) {
+        { item ->
+            when (item.type) {
+                ClipType.URL -> if (!ClipboardHelper.openUrl(context, item.content)) onShowToast("无法打开链接")
+                ClipType.PHONE -> ClipboardHelper.dialPhone(context, item.content)
+                ClipType.EMAIL -> ClipboardHelper.sendEmail(context, item.content)
+                else -> {
+                    ClipboardHelper.copyText(context, item.content)
+                    onMarkClipboardHandled(item.content)
+                    onShowToast("已复制到剪贴板")
+                }
+            }
+        }
+    }
+    val handleDeleteClip = remember(repository, scope, onTriggerHaptic, onShowToast) {
+        { id: String ->
+            onTriggerHaptic()
+            scope.launch {
+                repository.deleteClips(listOf(id))
+                onShowToast("已删除记录")
+            }
+            Unit
+        }
+    }
+    val handleCutClip = remember(repository, context, scope, onTriggerHaptic, onMarkClipboardHandled, onShowToast) {
+        { item: ClipItem ->
+            onTriggerHaptic()
+            if (item.imagePath != null) {
+                scope.launch {
+                    val ok = withContext(Dispatchers.IO) {
+                        ClipboardHelper.copyImageStaged(context, item.imagePath)
+                    }
+                    if (ok) {
+                        repository.deleteClips(listOf(item.id))
+                        onShowToast("已剪切图片到剪贴板")
+                    } else {
+                        onShowToast("图片文件不存在")
+                    }
+                }
+            } else {
+                ClipboardHelper.copyText(context, item.content, isSensitive = item.isSensitive)
+                onMarkClipboardHandled(item.content)
+                scope.launch {
+                    repository.deleteClips(listOf(item.id))
+                    onShowToast("已剪切到剪贴板")
+                }
+            }
+            Unit
+        }
+    }
+    val handleTogglePin = remember(repository, scope, onTriggerHaptic) {
+        { id: String ->
+            onTriggerHaptic()
+            scope.launch { repository.togglePin(id) }
+            Unit
+        }
+    }
+    val handleReorderClips = remember(repository, scope) {
+        { orderedIds: List<String> ->
+            scope.launch { repository.reorderClipsByIds(orderedIds) }
+            Unit
+        }
+    }
+    val handleBatchPin = remember(repository, scope, onShowToast) {
+        { ids: Set<String>, pinned: Boolean ->
+            scope.launch {
+                repository.pinClips(ids, pinned)
+                onShowToast("已置顶 ${ids.size} 项")
+            }
+            Unit
+        }
+    }
+    val handleBatchDelete = remember(repository, scope, onShowToast) {
+        { ids: Set<String> ->
+            scope.launch {
+                repository.deleteClips(ids)
+                onShowToast("已删除 ${ids.size} 项")
+            }
+            Unit
+        }
+    }
+    val handleBatchAddTag = remember(repository, scope, onShowToast) {
+        { ids: Set<String>, tag: String ->
+            scope.launch {
+                repository.addTagToClips(ids, tag)
+                onShowToast("已添加标签 #$tag")
+            }
+            Unit
+        }
+    }
+
+    HomeScreen(
+        clips = clips,
+        isWideRail = isWideRail,
+        reselectSignal = reselectSignal,
+        onSelectionModeChange = onSelectionModeChange,
+        onSyncClipboard = handleSync,
+        onCreateNew = onCreateNew,
+        onCopyClip = handleCopyClip,
+        onCopyText = handleCopyText,
+        onQuickAction = handleQuickAction,
+        onEditClip = onOpenDetail,
+        onDeleteClip = handleDeleteClip,
+        onCutClip = handleCutClip,
+        onTogglePin = handleTogglePin,
+        onReorderClips = handleReorderClips,
+        onBatchPin = handleBatchPin,
+        onBatchDelete = handleBatchDelete,
+        onBatchAddTag = handleBatchAddTag,
+        onOpenMergeSheet = onOpenMergeSheet
+    )
+}
+
+@Composable
+private fun SettingsRoute(
+    repository: ClipRepository,
+    settings: AppSettings,
+    isWideRail: Boolean,
+    reselectSignal: Int,
+    onToggleForegroundService: (Boolean) -> Unit,
+    onExportBackup: () -> Unit,
+    onImportBackup: () -> Unit,
+    onShowToast: (String) -> Unit
+) {
+    val clipCount by repository.clipCount.collectAsState()
+    val scope = rememberCoroutineScope()
+
+    val handleUpdateSettings = remember(repository) {
+        { transform: (AppSettings) -> AppSettings ->
+            repository.updateSettings(transform)
+        }
+    }
+    val handleSetPinLock = remember(repository, onShowToast) {
+        { pin: String? ->
+            repository.setPinLock(pin)
+            onShowToast(if (pin == null) "已关闭 PIN 锁" else "PIN 锁已更新")
+        }
+    }
+    val handleLockNow = remember(repository) {
+        { repository.lockNowIfEnabled() }
+    }
+    val handleClearUnpinned = remember(repository, scope, onShowToast) {
+        {
+            scope.launch {
+                repository.clearUnpinned()
+                onShowToast("已清空未置顶记录")
+            }
+            Unit
+        }
+    }
+
+    SettingsScreen(
+        settings = settings,
+        isWideRail = isWideRail,
+        clipCount = clipCount,
+        reselectSignal = reselectSignal,
+        onUpdateSettings = handleUpdateSettings,
+        onToggleForegroundService = onToggleForegroundService,
+        onSetPinLock = handleSetPinLock,
+        onLockNow = handleLockNow,
+        onClearUnpinned = handleClearUnpinned,
+        onExportBackup = onExportBackup,
+        onImportBackup = onImportBackup
+    )
 }

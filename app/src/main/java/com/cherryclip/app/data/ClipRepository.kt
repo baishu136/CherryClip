@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
@@ -38,8 +39,14 @@ class ClipRepository(context: Context) {
     private val _clips = MutableStateFlow<List<ClipItem>>(emptyList())
     val clips: StateFlow<List<ClipItem>> = _clips.asStateFlow()
 
+    private val _clipCount = MutableStateFlow(0)
+    val clipCount: StateFlow<Int> = _clipCount.asStateFlow()
+
     private val _snippets = MutableStateFlow<List<ClipSnippet>>(emptyList())
     val snippets: StateFlow<List<ClipSnippet>> = _snippets.asStateFlow()
+
+    private val _snippetCount = MutableStateFlow(0)
+    val snippetCount: StateFlow<Int> = _snippetCount.asStateFlow()
 
     private val _settings = MutableStateFlow(loadSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
@@ -47,20 +54,64 @@ class ClipRepository(context: Context) {
     private val _isLocked = MutableStateFlow(_settings.value.pinLockHash != null)
     val isLocked: StateFlow<Boolean> = _isLocked.asStateFlow()
 
+    @Volatile
+    private var lastHandledClipSignature: String = prefs.getString(KEY_LAST_HANDLED_CLIP_HASH, "") ?: ""
+
+    @Volatile
+    private var lastHandledClipTimestamp: Long = prefs.getLong(KEY_LAST_HANDLED_CLIP_TS, 0L)
+
     private val imageDir: File
         get() = File(appContext.filesDir, "clip_images").apply { if (!exists()) mkdirs() }
 
+    private val clipComparator = compareByDescending<ClipItem> { it.isPinned }
+        .thenByDescending { it.sortOrder }
+        .thenByDescending { it.updatedAt }
+    private val snippetComparator = compareByDescending<ClipSnippet> { it.isFavorite }
+        .thenByDescending { it.usageCount }
+        .thenByDescending { it.updatedAt }
+
     init {
         scope.launch {
-            seedFirstRunIfNeeded()
-            reloadFromDb()
-            applyRetentionPolicyLocked()
+            writeMutex.withLock {
+                seedFirstRunIfNeeded()
+                setClips(db.getAllClips())
+                setSnippets(db.getAllSnippets())
+                applyRetentionPolicyLocked()
+            }
         }
     }
 
-    private fun reloadFromDb() {
-        _clips.value = db.getAllClips()
-        _snippets.value = db.getAllSnippets()
+    /** 提供给短生命周期入口（如 ShareCaptureActivity）在应用级 IO 作用域下安全落库。 */
+    fun enqueueWrite(block: suspend ClipRepository.() -> Unit) {
+        scope.launch {
+            block()
+        }
+    }
+
+    private fun setClips(next: List<ClipItem>) {
+        _clips.value = next
+        _clipCount.value = next.size
+    }
+
+    private fun setSnippets(next: List<ClipSnippet>) {
+        _snippets.value = next
+        _snippetCount.value = next.size
+    }
+
+    private fun nextTopSortOrderLocked(pinned: Boolean, stepOffset: Long = 0L): Long {
+        val now = System.currentTimeMillis()
+        val maxExisting = _clips.value.asSequence()
+            .filter { it.isPinned == pinned }
+            .maxOfOrNull { it.sortOrder } ?: 0L
+        return maxOf(now, maxExisting + 100L) + stepOffset
+    }
+
+    private fun publishClips(next: List<ClipItem>) {
+        setClips(next.sortedWith(clipComparator))
+    }
+
+    private fun publishSnippets(next: List<ClipSnippet>) {
+        setSnippets(next.sortedWith(snippetComparator))
     }
 
     private fun seedFirstRunIfNeeded() {
@@ -100,7 +151,7 @@ class ClipRepository(context: Context) {
                 updatedAt = now - 3000
             )
         )
-        defaultSnippets.forEach { db.upsertSnippet(it) }
+        db.upsertSnippets(defaultSnippets)
 
         val starterClips = listOf(
             ClipItem(
@@ -123,7 +174,7 @@ class ClipRepository(context: Context) {
                 updatedAt = now - 1000
             ),
             ClipItem(
-                content = """{"app":"CherryClip","style":"Cherry Studio","features":["自动识别","常用片段","文本工具箱","二维码"]}""",
+                content = """{"app":"CherryClip","style":"Cherry Studio","features":["自动识别","自由拖拽","文本工具箱","二维码"]}""",
                 title = "JSON 智能识别示例",
                 type = ClipType.CODE,
                 tags = listOf("JSON"),
@@ -141,7 +192,7 @@ class ClipRepository(context: Context) {
                 updatedAt = now - 3000
             )
         )
-        starterClips.forEach { db.upsertClip(it) }
+        db.upsertClips(starterClips)
         prefs.edit().putBoolean(KEY_INITIALIZED, true).apply()
     }
 
@@ -150,27 +201,29 @@ class ClipRepository(context: Context) {
         title: String = "",
         tags: List<String> = emptyList(),
         fromAutoCapture: Boolean = false
-    ): ClipItem? {
+    ): ClipItem? = withContext(Dispatchers.IO) {
         val cleaned = rawText
-        if (cleaned.isBlank()) return null
+        if (cleaned.isBlank()) return@withContext null
 
         val currentSettings = _settings.value
         val classification = ContentClassifier.classify(cleaned)
         if (fromAutoCapture && currentSettings.ignoreSensitiveClips && classification.isSensitive) {
-            return null
+            return@withContext null
         }
 
-        return writeMutex.withLock {
+        writeMutex.withLock {
             val now = System.currentTimeMillis()
+            val currentList = _clips.value
             val existing = if (currentSettings.deduplicateClips) {
-                db.getAllClips().firstOrNull { it.imagePath == null && it.content == cleaned }
+                currentList.firstOrNull { it.imagePath == null && it.content == cleaned }
             } else null
 
             val item = if (existing != null) {
                 existing.copy(
                     updatedAt = now,
                     copyCount = existing.copyCount + 1,
-                    tags = if (tags.isNotEmpty()) (existing.tags + tags).distinct() else existing.tags
+                    tags = if (tags.isNotEmpty()) (existing.tags + tags).distinct() else existing.tags,
+                    sortOrder = nextTopSortOrderLocked(existing.isPinned)
                 )
             } else {
                 ClipItem(
@@ -181,18 +234,24 @@ class ClipRepository(context: Context) {
                     isSensitive = classification.isSensitive,
                     metadata = classification.metadata,
                     createdAt = now,
-                    updatedAt = now
+                    updatedAt = now,
+                    sortOrder = nextTopSortOrderLocked(false)
                 )
             }
             db.upsertClip(item)
+            val updatedList = if (existing != null) {
+                currentList.map { if (it.id == item.id) item else it }
+            } else {
+                currentList + item
+            }
+            publishClips(updatedList)
             applyRetentionPolicyLocked()
-            reloadFromDb()
             item
         }
     }
 
-    suspend fun addImageClip(uri: Uri, caption: String = ""): ClipItem? {
-        return writeMutex.withLock {
+    suspend fun addImageClip(uri: Uri, caption: String = ""): ClipItem? = withContext(Dispatchers.IO) {
+        writeMutex.withLock {
             val savedFile = copyUriToImageFile(uri) ?: return@withLock null
             val now = System.currentTimeMillis()
             val item = ClipItem(
@@ -202,17 +261,18 @@ class ClipRepository(context: Context) {
                 imagePath = savedFile.absolutePath,
                 metadata = "${(savedFile.length() / 1024).coerceAtLeast(1)} KB",
                 createdAt = now,
-                updatedAt = now
+                updatedAt = now,
+                sortOrder = nextTopSortOrderLocked(false)
             )
             db.upsertClip(item)
+            publishClips(_clips.value + item)
             applyRetentionPolicyLocked()
-            reloadFromDb()
             item
         }
     }
 
-    suspend fun addBitmapClip(bitmap: Bitmap, caption: String = ""): ClipItem? {
-        return writeMutex.withLock {
+    suspend fun addBitmapClip(bitmap: Bitmap, caption: String = ""): ClipItem? = withContext(Dispatchers.IO) {
+        writeMutex.withLock {
             val file = File(imageDir, "clip_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.png")
             val ok = runCatching {
                 FileOutputStream(file).use { out ->
@@ -228,11 +288,12 @@ class ClipRepository(context: Context) {
                 imagePath = file.absolutePath,
                 metadata = "${bitmap.width}×${bitmap.height}",
                 createdAt = now,
-                updatedAt = now
+                updatedAt = now,
+                sortOrder = nextTopSortOrderLocked(false)
             )
             db.upsertClip(item)
+            publishClips(_clips.value + item)
             applyRetentionPolicyLocked()
-            reloadFromDb()
             item
         }
     }
@@ -253,7 +314,7 @@ class ClipRepository(context: Context) {
         }.getOrNull()
     }
 
-    suspend fun updateClip(updated: ClipItem) {
+    suspend fun updateClip(updated: ClipItem): Unit = withContext(Dispatchers.IO) {
         writeMutex.withLock {
             val classification = if (updated.imagePath != null) {
                 ContentClassifier.classify(updated.content, hasImage = true)
@@ -267,97 +328,160 @@ class ClipRepository(context: Context) {
                 updatedAt = System.currentTimeMillis()
             )
             db.upsertClip(finalItem)
-            reloadFromDb()
+            publishClips(_clips.value.map { if (it.id == finalItem.id) finalItem else it })
         }
     }
 
-    suspend fun togglePin(id: String) {
+    suspend fun togglePin(id: String): Unit = withContext(Dispatchers.IO) {
         writeMutex.withLock {
-            val target = db.getAllClips().firstOrNull { it.id == id } ?: return@withLock
-            db.upsertClip(target.copy(isPinned = !target.isPinned))
-            reloadFromDb()
+            val currentList = _clips.value
+            val target = currentList.firstOrNull { it.id == id } ?: return@withLock
+            val nextPinned = !target.isPinned
+            val updated = target.copy(
+                isPinned = nextPinned,
+                sortOrder = nextTopSortOrderLocked(nextPinned)
+            )
+            db.upsertClip(updated)
+            publishClips(currentList.map { if (it.id == id) updated else it })
         }
     }
 
-    suspend fun pinClips(ids: Collection<String>, pinned: Boolean) {
+    suspend fun pinClips(ids: Collection<String>, pinned: Boolean): Unit = withContext(Dispatchers.IO) {
         writeMutex.withLock {
             val idSet = ids.toSet()
-            db.getAllClips().filter { it.id in idSet }.forEach {
-                db.upsertClip(it.copy(isPinned = pinned))
+            val changed = mutableListOf<ClipItem>()
+            var offset = 0L
+            val next = _clips.value.map { item ->
+                if (item.id in idSet && item.isPinned != pinned) {
+                    offset += 10L
+                    item.copy(
+                        isPinned = pinned,
+                        sortOrder = nextTopSortOrderLocked(pinned, stepOffset = -offset)
+                    ).also { changed.add(it) }
+                } else item
             }
-            reloadFromDb()
+            if (changed.isNotEmpty()) {
+                db.upsertClips(changed)
+                publishClips(next)
+            }
         }
     }
 
-    suspend fun addTagToClips(ids: Collection<String>, tag: String) {
+    /** 持久化拖拽重排后的顺序：分别保持置顶区与普通区内的相对位置并更新 sort_order。 */
+    suspend fun reorderClipsByIds(orderedIds: List<String>): Unit = withContext(Dispatchers.IO) {
+        if (orderedIds.isEmpty()) return@withContext
+        writeMutex.withLock {
+            val current = _clips.value
+            val next = applyReorderedClipIds(current, orderedIds)
+            val prevOrders = current.associate { it.id to it.sortOrder }
+            val changedOrders = next.mapNotNull { item ->
+                if (prevOrders[item.id] != item.sortOrder) item.id to item.sortOrder else null
+            }
+            if (changedOrders.isNotEmpty()) {
+                db.updateClipSortOrders(changedOrders)
+                publishClips(next)
+            }
+        }
+    }
+
+    suspend fun addTagToClips(ids: Collection<String>, tag: String): Unit = withContext(Dispatchers.IO) {
         val cleanTag = tag.trim()
-        if (cleanTag.isEmpty()) return
+        if (cleanTag.isEmpty()) return@withContext
         writeMutex.withLock {
             val idSet = ids.toSet()
-            db.getAllClips().filter { it.id in idSet }.forEach {
-                db.upsertClip(it.copy(tags = (it.tags + cleanTag).distinct()))
+            val changed = mutableListOf<ClipItem>()
+            val next = _clips.value.map { item ->
+                if (item.id in idSet) {
+                    item.copy(tags = (item.tags + cleanTag).distinct()).also { changed.add(it) }
+                } else item
             }
-            reloadFromDb()
+            if (changed.isNotEmpty()) {
+                db.upsertClips(changed)
+                publishClips(next)
+            }
         }
     }
 
-    suspend fun recordCopyUsage(id: String) {
+    suspend fun recordCopyUsage(id: String): Unit = withContext(Dispatchers.IO) {
         writeMutex.withLock {
-            val target = db.getAllClips().firstOrNull { it.id == id } ?: return@withLock
-            db.upsertClip(target.copy(copyCount = target.copyCount + 1))
-            reloadFromDb()
+            val currentList = _clips.value
+            val target = currentList.firstOrNull { it.id == id } ?: return@withLock
+            val updated = target.copy(copyCount = target.copyCount + 1)
+            db.upsertClip(updated)
+            // copyCount 不影响排序，直接原地替换即可，无需全量重新排序
+            setClips(currentList.map { if (it.id == id) updated else it })
         }
     }
 
-    suspend fun deleteClips(ids: Collection<String>) {
+    suspend fun deleteClips(ids: Collection<String>): Unit = withContext(Dispatchers.IO) {
         writeMutex.withLock {
             val idSet = ids.toSet()
-            db.getAllClips().filter { it.id in idSet }.forEach { item ->
-                item.imagePath?.let { path -> runCatching { File(path).delete() } }
+            val currentList = _clips.value
+            currentList.filter { it.id in idSet }.forEach { item ->
+                item.imagePath?.let { path ->
+                    ClipImageCache.evict(path)
+                    runCatching { File(path).delete() }
+                }
             }
             db.deleteClipsByIds(ids)
-            reloadFromDb()
+            setClips(currentList.filter { it.id !in idSet })
         }
     }
 
-    suspend fun clearUnpinned() {
+    suspend fun clearUnpinned(): Unit = withContext(Dispatchers.IO) {
         writeMutex.withLock {
-            db.getAllClips().filter { !it.isPinned }.forEach { item ->
-                item.imagePath?.let { path -> runCatching { File(path).delete() } }
+            val currentList = _clips.value
+            currentList.filter { !it.isPinned }.forEach { item ->
+                item.imagePath?.let { path ->
+                    ClipImageCache.evict(path)
+                    runCatching { File(path).delete() }
+                }
             }
             db.clearUnpinnedClips()
-            reloadFromDb()
+            setClips(currentList.filter { it.isPinned })
         }
     }
 
-    suspend fun upsertSnippet(snippet: ClipSnippet) {
+    suspend fun upsertSnippet(snippet: ClipSnippet): Unit = withContext(Dispatchers.IO) {
         writeMutex.withLock {
-            db.upsertSnippet(snippet.copy(updatedAt = System.currentTimeMillis()))
-            reloadFromDb()
+            val updated = snippet.copy(updatedAt = System.currentTimeMillis())
+            db.upsertSnippet(updated)
+            val currentList = _snippets.value
+            val exists = currentList.any { it.id == updated.id }
+            val next = if (exists) currentList.map { if (it.id == updated.id) updated else it } else currentList + updated
+            publishSnippets(next)
         }
     }
 
-    suspend fun incrementSnippetUsage(id: String) {
+    suspend fun incrementSnippetUsage(id: String): Unit = withContext(Dispatchers.IO) {
         writeMutex.withLock {
-            val target = db.getAllSnippets().firstOrNull { it.id == id } ?: return@withLock
-            db.upsertSnippet(target.copy(usageCount = target.usageCount + 1, updatedAt = System.currentTimeMillis()))
-            reloadFromDb()
+            val currentList = _snippets.value
+            val target = currentList.firstOrNull { it.id == id } ?: return@withLock
+            val updated = target.copy(usageCount = target.usageCount + 1, updatedAt = System.currentTimeMillis())
+            db.upsertSnippet(updated)
+            publishSnippets(currentList.map { if (it.id == id) updated else it })
         }
     }
 
-    suspend fun toggleSnippetFavorite(id: String) {
+    suspend fun toggleSnippetFavorite(id: String): Unit = withContext(Dispatchers.IO) {
         writeMutex.withLock {
-            val target = db.getAllSnippets().firstOrNull { it.id == id } ?: return@withLock
-            db.upsertSnippet(target.copy(isFavorite = !target.isFavorite))
-            reloadFromDb()
+            val currentList = _snippets.value
+            val target = currentList.firstOrNull { it.id == id } ?: return@withLock
+            val updated = target.copy(isFavorite = !target.isFavorite)
+            db.upsertSnippet(updated)
+            publishSnippets(currentList.map { if (it.id == id) updated else it })
         }
     }
 
-    suspend fun deleteSnippet(id: String) {
+    suspend fun deleteSnippet(id: String): Unit = withContext(Dispatchers.IO) {
         writeMutex.withLock {
             db.deleteSnippet(id)
-            reloadFromDb()
+            setSnippets(_snippets.value.filter { it.id != id })
         }
+    }
+
+    suspend fun exportBackupJsonAsync(): String = withContext(Dispatchers.Default) {
+        exportBackupJson()
     }
 
     fun exportBackupJson(): String {
@@ -370,21 +494,24 @@ class ClipRepository(context: Context) {
         return gson.toJson(payload)
     }
 
-    suspend fun importBackupJson(json: String): Result<Pair<Int, Int>> = runCatching {
-        val payload = gson.fromJson(json, BackupPayload::class.java)
-            ?: throw IllegalArgumentException("备份文件格式无效")
-        writeMutex.withLock {
-            payload.clips.forEach { clip ->
-                // Clear stale local image path if file does not exist on this device
-                val validPath = clip.imagePath?.takeIf { File(it).exists() }
-                db.upsertClip(clip.copy(imagePath = validPath))
+    suspend fun importBackupJson(json: String): Result<Pair<Int, Int>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = withContext(Dispatchers.Default) {
+                gson.fromJson(json, BackupPayload::class.java)
+                    ?: throw IllegalArgumentException("备份文件格式无效")
             }
-            payload.snippets.forEach { snippet ->
-                db.upsertSnippet(snippet)
+            writeMutex.withLock {
+                val preparedClips = payload.clips.map { clip ->
+                    val validPath = clip.imagePath?.takeIf { File(it).exists() }
+                    clip.copy(imagePath = validPath)
+                }
+                db.upsertClips(preparedClips)
+                db.upsertSnippets(payload.snippets)
+                setClips(db.getAllClips())
+                setSnippets(db.getAllSnippets())
             }
-            reloadFromDb()
+            payload.clips.size to payload.snippets.size
         }
-        payload.clips.size to payload.snippets.size
     }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
@@ -397,7 +524,6 @@ class ClipRepository(context: Context) {
         scope.launch {
             writeMutex.withLock {
                 applyRetentionPolicyLocked()
-                reloadFromDb()
             }
         }
     }
@@ -425,7 +551,7 @@ class ClipRepository(context: Context) {
 
     private fun applyRetentionPolicyLocked() {
         val s = _settings.value
-        val all = db.getAllClips()
+        val all = _clips.value
         val unpinned = all.filter { !it.isPinned }
         val toDelete = mutableSetOf<String>()
 
@@ -441,9 +567,13 @@ class ClipRepository(context: Context) {
 
         if (toDelete.isNotEmpty()) {
             all.filter { it.id in toDelete }.forEach { item ->
-                item.imagePath?.let { path -> runCatching { File(path).delete() } }
+                item.imagePath?.let { path ->
+                    ClipImageCache.evict(path)
+                    runCatching { File(path).delete() }
+                }
             }
             db.deleteClipsByIds(toDelete)
+            setClips(all.filter { it.id !in toDelete })
         }
     }
 
@@ -476,10 +606,31 @@ class ClipRepository(context: Context) {
             .apply()
     }
 
-    private fun sha256(input: String): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray())
-        return digest.joinToString("") { "%02x".format(it) }
+    /** 判断焦点恢复/监听自动捕获是否应跳过该文本（同一内容且剪贴板时间戳未更新时跨进程仍跳过）。 */
+    fun shouldSkipAutoCapture(rawText: String, clipTimestamp: Long): Boolean {
+        if (rawText.isBlank()) return true
+        return shouldSkipAutoCapturedClipboard(
+            signature = sha256(rawText),
+            clipTimestamp = clipTimestamp,
+            lastHandledSignature = lastHandledClipSignature,
+            lastHandledTimestamp = lastHandledClipTimestamp
+        )
     }
+
+    /** 持久化记录最近一次由应用写入或已处理的系统剪贴板摘要与时间戳。 */
+    fun markClipboardTextHandled(rawText: String, clipTimestamp: Long = 0L) {
+        if (rawText.isBlank()) return
+        val sig = sha256(rawText)
+        val safeTs = clipTimestamp.coerceAtLeast(0L)
+        lastHandledClipSignature = sig
+        lastHandledClipTimestamp = safeTs
+        prefs.edit()
+            .putString(KEY_LAST_HANDLED_CLIP_HASH, sig)
+            .putLong(KEY_LAST_HANDLED_CLIP_TS, safeTs)
+            .apply()
+    }
+
+    private fun sha256(input: String): String = computeClipboardSignature(input)
 
     companion object {
         private const val PREFS_NAME = "cherry_clip_prefs"
@@ -493,5 +644,69 @@ class ClipRepository(context: Context) {
         private const val KEY_RETENTION_DAYS = "retention_days"
         private const val KEY_PIN_HASH = "pin_hash"
         private const val KEY_HAPTIC = "haptic_feedback"
+        private const val KEY_LAST_HANDLED_CLIP_HASH = "last_handled_clip_hash"
+        private const val KEY_LAST_HANDLED_CLIP_TS = "last_handled_clip_ts"
     }
+}
+
+/** 计算文本的 SHA-256 摘要，避免将剪贴板明文直接持久化到轻量配置存储。 */
+internal fun computeClipboardSignature(input: String): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+    return digest.joinToString("") { "%02x".format(it) }
+}
+
+/**
+ * 纯函数判定：当剪贴板文本摘要与上次已处理/本应用写入的摘要一致，且时间戳未递增时跳过自动捕获。
+ */
+internal fun shouldSkipAutoCapturedClipboard(
+    signature: String,
+    clipTimestamp: Long,
+    lastHandledSignature: String?,
+    lastHandledTimestamp: Long
+): Boolean {
+    if (signature.isBlank() || lastHandledSignature.isNullOrBlank()) return false
+    if (signature != lastHandledSignature) return false
+    if (clipTimestamp <= 0L || lastHandledTimestamp <= 0L) return true
+    return clipTimestamp <= lastHandledTimestamp
+}
+
+/**
+ * 纯函数重排辅助：按 orderedIds 调整同置顶分区内的卡片顺位，并生成严格递减的 sortOrder。
+ */
+internal fun applyReorderedClipIds(
+    current: List<ClipItem>,
+    orderedIds: List<String>,
+    baseOrder: Long = System.currentTimeMillis()
+): List<ClipItem> {
+    if (current.isEmpty() || orderedIds.isEmpty()) return current
+    val rank = HashMap<String, Int>(orderedIds.size)
+    orderedIds.forEachIndexed { index, id -> rank.putIfAbsent(id, index) }
+
+    fun reorderPartition(group: List<ClipItem>, startOrder: Long): List<ClipItem> {
+        if (group.isEmpty()) return emptyList()
+        val slots = mutableListOf<Int>()
+        val participating = mutableListOf<ClipItem>()
+        group.forEachIndexed { index, item ->
+            if (item.id in rank) {
+                slots.add(index)
+                participating.add(item)
+            }
+        }
+        val sortedParticipating = participating.sortedBy { rank.getValue(it.id) }
+        val arranged = group.toMutableList()
+        slots.forEachIndexed { i, slotIndex ->
+            arranged[slotIndex] = sortedParticipating[i]
+        }
+        return arranged.mapIndexed { idx, item ->
+            item.copy(sortOrder = startOrder - idx * 100L)
+        }
+    }
+
+    val pinned = current.filter { it.isPinned }
+    val unpinned = current.filter { !it.isPinned }
+    val safeBase = maxOf(baseOrder, current.maxOfOrNull { it.sortOrder } ?: baseOrder) + 1000L
+    val reorderedPinned = reorderPartition(pinned, safeBase)
+    val unpinnedBase = safeBase - (reorderedPinned.size + 1) * 100L
+    val reorderedUnpinned = reorderPartition(unpinned, unpinnedBase)
+    return reorderedPinned + reorderedUnpinned
 }

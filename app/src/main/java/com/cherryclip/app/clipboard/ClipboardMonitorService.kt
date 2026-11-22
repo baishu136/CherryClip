@@ -28,13 +28,18 @@ class ClipboardMonitorService : Service() {
         val repo = (application as CherryClipApp).repository
         when (val result = ClipboardHelper.readCurrentClipboard(this)) {
             is ClipboardHelper.ClipboardReadResult.Text -> {
-                serviceScope.launch {
-                    repo.addTextClip(result.value, fromAutoCapture = true)
+                if (!repo.shouldSkipAutoCapture(result.value, result.timestamp)) {
+                    repo.markClipboardTextHandled(result.value, result.timestamp)
+                    serviceScope.launch {
+                        repo.addTextClip(result.value, fromAutoCapture = true)
+                    }
                 }
             }
             is ClipboardHelper.ClipboardReadResult.ImageUri -> {
-                serviceScope.launch {
-                    repo.addImageClip(result.uri)
+                if (!ClipboardHelper.isOwnFileProviderUri(this, result.uri)) {
+                    serviceScope.launch {
+                        repo.addImageClip(result.uri)
+                    }
                 }
             }
             ClipboardHelper.ClipboardReadResult.Empty -> Unit

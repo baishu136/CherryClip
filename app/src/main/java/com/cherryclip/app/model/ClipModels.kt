@@ -1,5 +1,6 @@
 package com.cherryclip.app.model
 
+import androidx.compose.runtime.Immutable
 import java.util.UUID
 
 enum class ClipType(val label: String) {
@@ -31,10 +32,10 @@ enum class ThemeMode(val label: String) {
 
 enum class MainTab(val label: String) {
     HISTORY("剪贴板"),
-    SNIPPETS("常用片段"),
     SETTINGS("设置")
 }
 
+@Immutable
 data class ClipItem(
     val id: String = UUID.randomUUID().toString(),
     val content: String,
@@ -47,9 +48,11 @@ data class ClipItem(
     val metadata: String = "",
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
-    val copyCount: Int = 1
+    val copyCount: Int = 1,
+    val sortOrder: Long = updatedAt
 )
 
+@Immutable
 data class ClipSnippet(
     val id: String = UUID.randomUUID().toString(),
     val title: String,
@@ -61,6 +64,7 @@ data class ClipSnippet(
     val updatedAt: Long = System.currentTimeMillis()
 )
 
+@Immutable
 data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val autoCaptureOnFocus: Boolean = true,
@@ -73,6 +77,7 @@ data class AppSettings(
     val hapticFeedback: Boolean = true
 )
 
+@Immutable
 data class BackupPayload(
     val version: Int = 1,
     val exportedAt: Long = System.currentTimeMillis(),
